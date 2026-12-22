@@ -3,6 +3,7 @@ package redo_test
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -165,6 +166,155 @@ func TestRunner(t *testing.T) {
 		cancel()
 		is.NotError(t, <-done)
 	})
+
+	t.Run("does not restart when a file changes in a skipped directory", func(t *testing.T) {
+		tests := []struct {
+			name string
+			dir  string
+		}{
+			{name: "hidden directory in the root", dir: ".hidden"},
+			{name: "directory inside a hidden directory", dir: ".claude/worktrees/x"},
+			{name: "hidden directory inside a visible directory", dir: "visible/.hidden"},
+			{name: "node_modules", dir: "node_modules"},
+		}
+
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				dir := t.TempDir()
+				is.NotError(t, os.MkdirAll(filepath.Join(dir, test.dir), 0755))
+
+				buf := startWithSentinel(t, dir, "**/*.go", test.dir+"/*.go")
+
+				writeFile(t, filepath.Join(dir, test.dir, "main.go"), "package main")
+				touchSentinel(t, dir, buf)
+
+				is.Equal(t, 0, strings.Count(buf.String(), "[redo] Restarting app"))
+			})
+		}
+	})
+
+	t.Run("does not restart when a file changes in a skipped directory created while running", func(t *testing.T) {
+		tests := []struct {
+			name string
+			dir  string
+		}{
+			{name: "hidden directory in the root", dir: ".hidden"},
+			{name: "hidden directory inside a visible directory", dir: "visible/.hidden"},
+			{name: "node_modules", dir: "node_modules"},
+		}
+
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				dir := t.TempDir()
+				is.NotError(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(test.dir)), 0755))
+
+				buf := startWithSentinel(t, dir, "**/*.go", test.dir+"/*.go")
+
+				is.NotError(t, os.Mkdir(filepath.Join(dir, test.dir), 0755))
+				touchSentinel(t, dir, buf)
+
+				writeFile(t, filepath.Join(dir, test.dir, "main.go"), "package main")
+				touchSentinel(t, dir, buf)
+
+				is.Equal(t, 0, strings.Count(buf.String(), "[redo] Restarting app"))
+			})
+		}
+	})
+
+	t.Run("restarts when a file changes in a visible directory created while running", func(t *testing.T) {
+		dir := t.TempDir()
+
+		buf := startWithSentinel(t, dir, "**/*.go")
+
+		is.NotError(t, os.Mkdir(filepath.Join(dir, "cmd"), 0755))
+		touchSentinel(t, dir, buf)
+
+		writeFile(t, filepath.Join(dir, "cmd", "main.go"), "package main")
+		waitFor(t, buf, "[redo] Restarting app (cmd/main.go changed)", 2*time.Second)
+	})
+
+	t.Run("restarts when a hidden file changes in a watched directory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, ".env"), "GLITTER=some")
+
+		buf := startWithSentinel(t, dir, ".env")
+
+		writeFile(t, filepath.Join(dir, ".env"), "GLITTER=more")
+		waitFor(t, buf, "[redo] Restarting app (.env changed)", 2*time.Second)
+	})
+
+	t.Run("watches the root even if it would be skipped as a subdirectory", func(t *testing.T) {
+		tests := []struct {
+			name string
+			root string
+		}{
+			{name: "hidden root", root: ".project"},
+			{name: "root inside a hidden directory", root: ".claude/worktrees/x"},
+			{name: "root called node_modules", root: "node_modules"},
+		}
+
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), test.root)
+				is.NotError(t, os.MkdirAll(filepath.Join(dir, "cmd"), 0755))
+
+				buf := startWithSentinel(t, dir, "**/*.go")
+
+				writeFile(t, filepath.Join(dir, "cmd", "main.go"), "package main")
+				waitFor(t, buf, "[redo] Restarting app (cmd/main.go changed)", 2*time.Second)
+			})
+
+			t.Run(test.name+", given as the current directory", func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), test.root)
+				is.NotError(t, os.MkdirAll(filepath.Join(dir, "cmd"), 0755))
+				t.Chdir(dir)
+
+				buf := startWithSentinel(t, ".", "**/*.go")
+
+				writeFile(t, filepath.Join("cmd", "main.go"), "package main")
+				waitFor(t, buf, "[redo] Restarting app (cmd/main.go changed)", 2*time.Second)
+			})
+		}
+	})
+}
+
+// startWithSentinel runs a [redo.Runner] in dir until the test ends, and returns its output once it is watching.
+// It has an "app" command with the given watch patterns, and a "sentinel" command for use with [touchSentinel].
+func startWithSentinel(t *testing.T, dir string, watch ...string) *syncBuf {
+	t.Helper()
+
+	var buf syncBuf
+	r := redo.New(dir, redo.Config{
+		Commands: []redo.CommandConfig{
+			{Name: "app", Run: "true", Watch: watch},
+			{Name: "sentinel", Run: "true", Watch: []string{"sentinel.txt"}},
+		},
+	}, &buf)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		is.NotError(t, <-done)
+	})
+
+	waitFor(t, &buf, "[redo] Starting sentinel:", 2*time.Second)
+
+	return &buf
+}
+
+// touchSentinel changes the sentinel file in dir and waits for the "sentinel" command to restart, twice.
+// The second time gives any restarts caused by changes made before the call time to show up in the output.
+func touchSentinel(t *testing.T, dir string, buf *syncBuf) {
+	t.Helper()
+	for range 2 {
+		count := strings.Count(buf.String(), "[redo] Restarting sentinel")
+		writeFile(t, filepath.Join(dir, "sentinel.txt"), "beep")
+		waitForCount(t, buf, "[redo] Restarting sentinel", count+1, 2*time.Second)
+	}
 }
 
 // syncBuf is a concurrency-safe buffer for test output.
