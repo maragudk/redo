@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,7 +146,8 @@ func (r *Runner) addWatchDirs() error {
 			return nil
 		}
 		if d.IsDir() {
-			if shouldSkipDir(d.Name()) {
+			// The root is always watched, whatever it is called.
+			if path != r.dir && shouldSkipDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			if err := r.watcher.Add(path); err != nil {
@@ -157,10 +159,13 @@ func (r *Runner) addWatchDirs() error {
 	})
 }
 
+// shouldSkipDir reports whether a directory below the root with the given name is left unwatched.
+// That's all hidden directories, such as .git, as well as node_modules.
 func shouldSkipDir(name string) bool {
-	return name == ".git" || name == "node_modules"
+	return strings.HasPrefix(name, ".") || name == "node_modules"
 }
 
+// containsSkippedDir reports whether any element of relPath, a directory path relative to the root, should be skipped.
 func containsSkippedDir(relPath string) bool {
 	dir := relPath
 	for dir != "." && dir != "" {

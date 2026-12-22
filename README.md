@@ -46,6 +46,8 @@ redo
 
 All commands start immediately. When a file matching a command's watch patterns changes, that command is killed and restarted.
 
+Hidden directories (such as `.git` and `.claude`) and `node_modules` below the project root are never watched, even if a pattern names them explicitly. Hidden files in watched directories, such as `.env`, still trigger restarts.
+
 Output is prefixed with the command name in the terminal:
 
 ```
